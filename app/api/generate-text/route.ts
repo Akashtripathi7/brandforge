@@ -174,19 +174,41 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "GEMINI_API_KEY not configured" }, { status: 503 });
     }
 
-    const model = genAI.getGenerativeModel({
-      model: "gemini-2.5-flash",
-      generationConfig: {
-        temperature: 1.0,
-        topP: 0.95,
-        responseMimeType: "application/json",
-      },
-    });
+    const models = ["gemini-2.5-flash", "gemini-2.0-flash"];
+    const maxRetries = 3;
+    const prompt = buildPrompt(formData);
 
-    const result = await model.generateContent(buildPrompt(formData));
-    const text = result.response.text();
-    const parsed = JSON.parse(text);
-    return NextResponse.json(parsed);
+    let lastErr: unknown;
+    for (const modelName of models) {
+      const model = genAI.getGenerativeModel({
+        model: modelName,
+        generationConfig: {
+          temperature: 1.0,
+          topP: 0.95,
+          responseMimeType: "application/json",
+        },
+      });
+
+      for (let attempt = 0; attempt < maxRetries; attempt++) {
+        try {
+          const result = await model.generateContent(prompt);
+          const text = result.response.text();
+          const parsed = JSON.parse(text);
+          return NextResponse.json(parsed);
+        } catch (err: unknown) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : "";
+          const is503 = msg.includes("503") || msg.includes("Service Unavailable") || msg.includes("high demand");
+          if (!is503) throw err; // non-transient error, bail immediately
+          if (attempt < maxRetries - 1) {
+            await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt)); // 1s, 2s, 4s
+          }
+        }
+      }
+      // all retries for this model exhausted, try next model
+    }
+
+    throw lastErr;
   } catch (err: unknown) {
     console.error("Gemini text generation error:", err);
     const message = err instanceof Error ? err.message : "Text generation failed";
